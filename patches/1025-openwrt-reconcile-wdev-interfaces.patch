@@ -1,0 +1,75 @@
+diff --git a/patches/openwrt/0031-wifi-scripts-reconcile-wdev-interfaces.patch b/patches/openwrt/0031-wifi-scripts-reconcile-wdev-interfaces.patch
+new file mode 100644
+index 0000000..ba87cf7
+--- /dev/null
++++ b/patches/openwrt/0031-wifi-scripts-reconcile-wdev-interfaces.patch
+@@ -0,0 +1,69 @@
++From 1e5d762595d7cde9f2e081e9298d0c4a073f18b9 Mon Sep 17 00:00:00 2001
++From: Felix Fietkau <nbd@nbd.name>
++Date: Mon, 28 Sep 2026 23:02:09 +0200
++Subject: [PATCH] wifi-scripts: pass all wdev.uc interfaces of a radio in one
++ call
++
++setup() ran wdev.uc set_config once per interface, each time with a
++configuration of that interface alone. set_config replaces the whole
++configuration of the radio, so each call stopped the interfaces of the
++calls before it: with two monitors, or a monitor and an adhoc
++interface, on one radio, only the last one stayed up. The configuration
++also passed through the shell inside single quotes, so a single quote
++in an SSID or a mesh_id broke the command, and two of them made the
++text between them run as shell code.
++
++Pass all interfaces in one call, also when the radio has none, so that
++removed interfaces stop. Pass the arguments as an array, which system()
++runs without a shell.
++
++Signed-off-by: Felix Fietkau <nbd@nbd.name>
++---
++ .../files-ucode/lib/netifd/wireless/mac80211.sh  | 16 ++++------------
++ 1 file changed, 4 insertions(+), 12 deletions(-)
++
++diff --git a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
++index 6c4fd89fec8ff6..77f9bd7005b7b5 100755
++--- a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
+++++ b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
++@@ -178,7 +178,6 @@ function setup() {
++ 	data.ifname_prefix = data.config.ifname_prefix;
++ 	if (!data.ifname_prefix)
++ 		data.ifname_prefix = data.phy + data.vif_phy_suffix + "-";
++-	let active_ifnames = [];
++ 
++ 	log('Starting');
++ 
++@@ -221,12 +220,10 @@ function setup() {
++ 
++ 		if (!v.config.ifname)
++ 			v.config.ifname = data.ifname_prefix + mode + mode_idx;
++-		push(active_ifnames, v.config.ifname);
++ 
++ 		if (v.config.encryption == 'owe' && v.config.owe_transition) {
++ 			mode_idx = idx[mode]++;
++ 			v.config.owe_transition_ifname = data.ifname_prefix + mode + mode_idx;
++-			push(active_ifnames, v.config.ifname);
++ 		}
++ 
++ 		switch (mode) {
++@@ -296,15 +293,10 @@ function setup() {
++ 		wdev_data[v.config.ifname] = config;
++ 	}
++ 
++-	for (let ifname in active_ifnames) {
++-		if (!wdev_data[ifname])
++-			continue;
++-
++-		let if_config = {
++-			[ifname]: wdev_data[ifname]
++-		};
++-		system(`ucode /usr/share/hostap/wdev.uc ${data.phy}${data.phy_suffix} set_config '${if_config}'`);
++-	}
+++	system([
+++		"ucode", "/usr/share/hostap/wdev.uc", data.phy + data.phy_suffix, "set_config",
+++		sprintf("%J", wdev_data),
+++	]);
++ 
++ 	if (fs.access('/usr/sbin/wpa_supplicant', 'x'))
++ 		supplicant.setup(supplicant_data, data);
