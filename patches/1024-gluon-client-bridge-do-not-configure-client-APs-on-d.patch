@@ -1,0 +1,54 @@
+From b4daa7e71ec0a3637bdb7d3d79efffeb7f487adc Mon Sep 17 00:00:00 2001
+From: Grische <github@grische.xyz>
+Date: Sun, 6 Dec 2026 13:03:10 +0100
+Subject: [PATCH 1024/1024] gluon-client-bridge: do not configure client APs on
+ disabled radios
+
+A radio that supports none of the outdoor channels is disabled in
+outdoor mode. The client AP assignment already ignores such a radio
+when it looks for a radio of the band which serves the clients.
+However, it still configured the client AP and the OWE AP on the
+disabled radio itself.
+
+On the Linksys MX5300 in outdoor mode, /etc/config/wireless thus
+contained the sections client_radio1 and owe_radio1 for the radio of
+the channels 36-64, although this radio is disabled and the interfaces
+never come up.
+
+Do not configure client interfaces on disabled radios.
+
+Assisted-by: Copilot:claude-opus-5.5
+---
+ .../lib/gluon/upgrade/320-gluon-client-bridge-wireless | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/package/gluon-client-bridge/luasrc/lib/gluon/upgrade/320-gluon-client-bridge-wireless b/package/gluon-client-bridge/luasrc/lib/gluon/upgrade/320-gluon-client-bridge-wireless
+index 8cee5cfc..b1de8f55 100755
+--- a/package/gluon-client-bridge/luasrc/lib/gluon/upgrade/320-gluon-client-bridge-wireless
++++ b/package/gluon-client-bridge/luasrc/lib/gluon/upgrade/320-gluon-client-bridge-wireless
+@@ -14,13 +14,21 @@ local function is_mesh_radio(radio)
+ 	return uci:get('wireless', 'mesh_' .. radio['.name']) ~= nil
+ end
+ 
++local function is_radio_disabled(radio)
++	return uci:get_bool('wireless', radio['.name'], 'disabled')
++end
++
+ wireless.foreach_radio(uci, function(radio)
+-	if not uci:get_bool('wireless', radio['.name'], 'disabled') and not is_mesh_radio(radio) then
++	if not is_radio_disabled(radio) and not is_mesh_radio(radio) then
+ 		count_band("band_" .. radio.band)
+ 	end
+ end)
+ 
+ local function is_disabled(radio)
++	if is_radio_disabled(radio) then
++		return true
++	end
++
+ 	-- now we assign radios to roles
+ 	local band = radio.band
+ 	local roles = wireless.radio_roles(uci, radio)
+-- 
+2.56.1
+

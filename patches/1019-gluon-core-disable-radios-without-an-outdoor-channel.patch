@@ -1,0 +1,121 @@
+From 48e11d1df9175de3b8914c11355ac1bb9adfaa3d Mon Sep 17 00:00:00 2001
+From: Grische <github@grische.xyz>
+Date: Sat, 5 Dec 2026 21:17:11 +0100
+Subject: [PATCH 1019/1024] gluon-core: disable radios without an outdoor
+ channel in outdoor mode
+
+In outdoor mode, every 5 GHz radio is set to channel auto with the
+outdoor chanlist of the site. A radio that supports none of these
+channels was configured with that list anyway, and hostapd failed to
+start on it:
+
+  hostapd: ACS: No available channels found
+  hostapd: Could not select hw_mode and channel. (-3)
+
+An example is the low 5 GHz radio of the Linksys MX5300, which only
+supports the channels 36-64, while the outdoor chanlist is usually
+100-140.
+
+Disable such a radio instead.
+
+Assisted-by: Copilot:claude-opus-5.5
+---
+ docs/user/site.rst                             |  2 ++
+ .../luasrc/lib/gluon/upgrade/200-wireless      | 18 +++++++++++++-----
+ .../luasrc/usr/lib/lua/gluon/wireless.lua      | 17 +++++++++++++++++
+ 3 files changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/docs/user/site.rst b/docs/user/site.rst
+index c5672f01..721ff791 100644
+--- a/docs/user/site.rst
++++ b/docs/user/site.rst
+@@ -169,6 +169,8 @@ wifi5 \: optional
+   When set this offers the outdoor mode flag for 5 GHz radios in the config mode which
+   reconfigures the AP to select its channel from outdoor chanlist, while respecting
+   regulatory specifications, and disables mesh on that radio.
++  A 5 GHz radio that supports none of the channels in ``outdoor_chanlist`` is
++  disabled in outdoor mode.
+   The ``outdoors`` option in turn allows to configure when outdoor mode will be enabled.
+   When set to ``true`` all 5 GHz radios will use outdoor channels, while on ``false``
+   the outdoor mode will be completely disabled. The default setting is ``'preset'``,
+diff --git a/package/gluon-core/luasrc/lib/gluon/upgrade/200-wireless b/package/gluon-core/luasrc/lib/gluon/upgrade/200-wireless
+index 34ea8ea9..054cde68 100755
+--- a/package/gluon-core/luasrc/lib/gluon/upgrade/200-wireless
++++ b/package/gluon-core/luasrc/lib/gluon/upgrade/200-wireless
+@@ -152,18 +152,23 @@ local function configure_mesh(radio, index, mesh_config)
+ 	})
+ end
+ 
++-- Sets the channel and returns false if the radio has no usable channel
+ local function set_channels(radio, radio_name, config)
+ 	if wireless.preserve_channels(uci) then
+-		return
++		return true
+ 	end
+-	local channel = get_channel(radio, config)
+-	uci:set('wireless', radio_name, 'channel', channel)
+ 
+ 	local chanlist
+ 	if radio.band == '5g' and wireless.is_outdoor(uci) then
+ 		chanlist = config.outdoor_chanlist()
++		if chanlist and not wireless.supports_chanlist(radio, chanlist) then
++			return false
++		end
+ 	end
++
++	uci:set('wireless', radio_name, 'channel', get_channel(radio, config))
+ 	uci:set('wireless', radio_name, 'channels', chanlist)
++	return true
+ end
+ 
+ wireless.foreach_radio(uci, function(radio, index, config)
+@@ -179,13 +184,16 @@ wireless.foreach_radio(uci, function(radio, index, config)
+ 		return
+ 	end
+ 
++	if not set_channels(radio, radio_name, config) then
++		uci:set('wireless', radio_name, 'disabled', true)
++		return
++	end
++
+ 	local htmode = get_htmode(radio)
+ 	local beacon_interval = config.beacon_interval()
+ 
+ 	uci:delete('wireless', radio_name, 'disabled')
+ 
+-	set_channels(radio, radio_name, config)
+-
+ 	uci:set('wireless', radio_name, 'htmode', htmode)
+ 	uci:set('wireless', radio_name, 'country', site.regdom())
+ 
+diff --git a/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless.lua b/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless.lua
+index 28baff64..cf0849f6 100644
+--- a/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless.lua
++++ b/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless.lua
+@@ -49,6 +49,23 @@ function M.supports_channel(radio, channel)
+ 	return false
+ end
+ 
++-- Returns true if the radio supports at least one channel of a chanlist in
++-- the hostapd format, e.g. '100-116 132-140'
++function M.supports_chanlist(radio, chanlist)
++	local freqlist = iwinfo.nl80211.freqlist(M.find_phy(radio))
++	for group in chanlist:gmatch('%S+') do
++		local first, last = group:match('^(%d+)-(%d+)$')
++		first = tonumber(first or group)
++		last = tonumber(last or group)
++		for _, chan in ipairs(freqlist) do
++			if chan.channel >= first and chan.channel <= last then
++				return true
++			end
++		end
++	end
++	return false
++end
++
+ local radio_mac_offsets = {
+ 	client = 0,
+ 	mesh = 1,
+-- 
+2.56.1
+

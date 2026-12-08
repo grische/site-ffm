@@ -1,0 +1,278 @@
+From 858eb6bdbda8b0e52632e8ad698f77bdf49ca767 Mon Sep 17 00:00:00 2001
+From: Grische <github@grische.xyz>
+Date: Sat, 5 Dec 2026 20:29:30 +0100
+Subject: [PATCH 1021/1024] gluon-core: add ranking of 5 GHz channels in the EU
+
+Some devices have a 5 GHz radio that cannot use the site channel. An
+example is the Linksys MX5300, whose ath10k radio only supports
+channels 100 and above. Such a radio uses ACS without a channel list.
+It can therefore end up on a channel with poor usability:
+
+- 149-173 are short range device channels limited to 25 mW.
+- 120-128 overlap with weather radars and need a 10 minute CAC
+  according to ETSI EN 301 893.
+- 144 is not allowed in the EU at all. On the MX5300 the ath10k radio
+  applies the GB rules from its EEPROM, so the kernel still offers it.
+
+Add a module that selects the channels for such a radio. In the
+regulatory domains with the harmonised EU/CEPT 5 GHz rules, it ranks
+the channels from best to worst: 36-48, 52-64 (DFS), 100-116 and
+132-140 (DFS), 120-128 (weather radar) and 149-173 (25 mW). The
+indoor-only channels 36-64 are skipped in outdoor mode. The module
+selects the best group with a usable channel and reduces the channel
+width rather than falling back to a worse group.
+
+A bonded channel is only usable if the radio supports all of its 20 MHz
+channels and they are all legal. This is necessary because the hostapd
+chanlist only restricts the primary channel. For example, 132-144 at
+80 MHz is never selected because 144 is not allowed in the EU. For the
+same reason, all 20 MHz channels of a bonded channel must be part of
+the channel list given by the site, if any.
+
+The maximum channel width is rounded down to 20, 40, 80 or 160 MHz.
+
+If the site gives a channel list, e.g. the outdoor chanlist, the
+ranking is applied to the listed channels first. The other channels are
+only used if none of the listed channels is usable. hostapd only
+switches to channels of the chanlist after a radar detection, so a
+smaller list leaves fewer channels to switch to. Avoiding the weather
+radar channels is still preferred because their 10 minute CAC keeps the
+radio off the air for longer.
+
+The rules are taken from wireless-regdb and EN 301 893 rather than from
+the kernel, because the kernel data depends on the driver. On the
+MX5300 the ath10k radio reports a 60 s CAC on the weather radar
+channels while the ath11k radio reports 600 s.
+
+Assisted-by: Copilot:claude-opus-5.5
+---
+ .../usr/lib/lua/gluon/wireless/channels.lua   | 217 ++++++++++++++++++
+ 1 file changed, 217 insertions(+)
+ create mode 100644 package/gluon-core/luasrc/usr/lib/lua/gluon/wireless/channels.lua
+
+diff --git a/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless/channels.lua b/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless/channels.lua
+new file mode 100644
+index 00000000..fa7110fd
+--- /dev/null
++++ b/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless/channels.lua
+@@ -0,0 +1,217 @@
++-- Channel selection for 5 GHz radios that cannot use the site channel
++--
++-- The regulatory data reported by the kernel is not suitable for this. Some
++-- drivers apply a regulatory domain of their own (e.g. ath10k may use the one
++-- from its EEPROM), the CAC time of the weather radar channels depends on the
++-- driver, and the regulatory domain active during an upgrade may differ from
++-- site.regdom. The rules below are therefore taken from wireless-regdb and
++-- ETSI EN 301 893 directly.
++
++local M = {}
++
++-- Regulatory domains whose 5 GHz rules in wireless-regdb 2026.09.03 match the
++-- harmonised EU/CEPT rules:
++--   5150 - 5250 MHz: 200 mW, NO-OUTDOOR
++--   5250 - 5350 MHz: 100 mW, NO-OUTDOOR, DFS
++--   5470 - 5725 MHz: 500 mW, DFS
++--   5725 - 5875 MHz: 25 mW (short range devices, ETSI EN 300 440)
++local etsi_regdoms = {}
++for _, regdom in ipairs({
++	'AD', 'AL', 'AT', 'BA', 'BE', 'BG', 'CH', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES',
++	'FI', 'FR', 'GR', 'HU', 'IE', 'IS', 'IT', 'LI', 'LT', 'LU', 'LV', 'MC', 'MD',
++	'ME', 'MK', 'MT', 'NL', 'NO', 'PL', 'PT', 'RO', 'SE', 'SI', 'SK',
++}) do
++	etsi_regdoms[regdom] = true
++end
++
++-- Usability tiers of the 20 MHz channels in the ETSI regulatory domains,
++-- from best to worst
++local TIER_INDOOR = 1     -- no DFS, indoor only
++local TIER_INDOOR_DFS = 2 -- DFS with 1 min CAC, indoor only
++local TIER_DFS = 3        -- DFS with 1 min CAC
++local TIER_WEATHER = 4    -- DFS with 10 min CAC (weather radars, 5600 - 5650 MHz)
++local TIER_SRD = 5        -- 25 mW
++
++local channel_tiers = {}
++
++local function set_tier(first, last, tier)
++	for channel = first, last, 4 do
++		channel_tiers[channel] = tier
++	end
++end
++
++set_tier(36, 48, TIER_INDOOR)
++set_tier(52, 64, TIER_INDOOR_DFS)
++set_tier(100, 116, TIER_DFS)
++set_tier(120, 128, TIER_WEATHER)
++set_tier(132, 140, TIER_DFS)
++set_tier(149, 173, TIER_SRD)
++
++local function is_indoor_tier(tier)
++	return tier == TIER_INDOOR or tier == TIER_INDOOR_DFS
++end
++
++function M.is_etsi(regdom)
++	return etsi_regdoms[regdom] == true
++end
++
++-- Returns a predicate that tells if a channel is part of a chanlist given in
++-- the hostapd format, e.g. '100-116 132-140'
++local function parse_chanlist(chanlist)
++	local ranges = {}
++
++	for group in chanlist:gmatch('%S+') do
++		local from, to = group:match('^(%d+)-(%d+)$')
++		if not from then
++			from = group:match('^(%d+)$')
++			to = from
++		end
++		if from then
++			table.insert(ranges, { tonumber(from), tonumber(to) })
++		end
++	end
++
++	return function(channel)
++		for _, range in ipairs(ranges) do
++			if channel >= range[1] and channel <= range[2] then
++				return true
++			end
++		end
++		return false
++	end
++end
++
++-- Returns the 20 MHz channels of the bonded channel of the given width that
++-- contains the channel. The bonded channels are aligned the same way as in
++-- hostapd: 40 MHz channels start at 36, 44, ..., 80 MHz channels at 36, 52,
++-- 100, 116, 132, 149, 165 and 160 MHz channels at 36, 100 and 149.
++local function segment(channel, width)
++	local base = 36
++	if channel >= 149 then
++		base = 149
++	elseif channel >= 100 then
++		base = 100
++	end
++
++	local count = width / 20
++	local first = base + math.floor((channel - base) / (4 * count)) * 4 * count
++
++	local channels = {}
++	for i = 0, count - 1 do
++		table.insert(channels, first + 4 * i)
++	end
++	return channels
++end
++
++-- Returns the sorted channels of all bonded channels of the given width
++-- which consist of usable channels only
++local function usable_segments(candidates, width, usable)
++	local found = {}
++
++	for _, candidate in ipairs(candidates) do
++		local channels = segment(candidate, width)
++		local complete = true
++		for _, channel in ipairs(channels) do
++			if not usable(channel) then
++				complete = false
++				break
++			end
++		end
++		if complete then
++			for _, channel in ipairs(channels) do
++				found[channel] = true
++			end
++		end
++	end
++
++	local ret = {}
++	for channel in pairs(found) do
++		table.insert(ret, channel)
++	end
++	table.sort(ret)
++	return ret
++end
++
++-- Returns the channels of the widest bonded channels up to the given width
++-- which consist of usable channels only, together with that width
++local function widest_usable_segments(candidates, max_width, usable)
++	local width = 160
++	while width > 20 and width > max_width do
++		width = width / 2
++	end
++
++	while width >= 20 do
++		local channels = usable_segments(candidates, width, usable)
++		if #channels > 0 then
++			return channels, width
++		end
++		width = width / 2
++	end
++end
++
++-- Selects the channels a 5 GHz radio may pick from when it cannot use the
++-- site channel.
++--
++-- supported: channels supported by the radio
++-- opts.regdom: the regulatory domain
++-- opts.width: the maximum channel width in MHz
++-- opts.outdoor: true if the radio must use outdoor channels only
++-- opts.chanlist: channels preferred by the site, in the hostapd format
++--
++-- Returns the list of channels and the channel width to use, or nil if no
++-- channel is usable. The channels of the site chanlist are preferred over all
++-- others. In the ETSI regulatory domains, the channels of the best usability
++-- tier are selected, even if this needs a smaller width.
++function M.select(supported, opts)
++	local etsi = M.is_etsi(opts.regdom)
++
++	local is_supported = {}
++	for _, channel in ipairs(supported) do
++		is_supported[channel] = true
++	end
++
++	local function usable(channel)
++		if not is_supported[channel] then
++			return false
++		end
++		if not etsi then
++			return true
++		end
++
++		local tier = channel_tiers[channel]
++		return tier ~= nil and not (opts.outdoor and is_indoor_tier(tier))
++	end
++
++	local function select_best(candidate)
++		if not etsi then
++			return widest_usable_segments(supported, opts.width, candidate)
++		end
++
++		for tier = TIER_INDOOR, TIER_SRD do
++			local channels, width = widest_usable_segments(supported, opts.width, function(channel)
++				return candidate(channel) and channel_tiers[channel] <= tier
++			end)
++			if channels then
++				return channels, width
++			end
++		end
++	end
++
++	if opts.chanlist then
++		local listed = parse_chanlist(opts.chanlist)
++		local channels, width = select_best(function(channel)
++			return usable(channel) and listed(channel)
++		end)
++		if channels then
++			return channels, width
++		end
++	end
++
++	if not etsi then
++		return nil
++	end
++
++	return select_best(usable)
++end
++
++return M
+-- 
+2.56.1
+

@@ -1,0 +1,98 @@
+From 79bb2cb5b75048884ebd2fd447162e80a159c930 Mon Sep 17 00:00:00 2001
+From: Grische <github@grische.xyz>
+Date: Sat, 5 Dec 2026 20:29:30 +0100
+Subject: [PATCH 1020/1024] gluon-client-bridge: disable client AP only next to
+ a client radio
+
+On devices with two radios on the same band, the radio which supports
+the site channel meshes and the other one serves the clients. To
+achieve this, the client AP was disabled on every radio which supports
+the site channel, as long as another radio of the band does not.
+
+This ignored whether the radios actually mesh. When the 5 GHz mesh is
+disabled in the config mode, no radio of the band meshes, but the radio
+which supports the site channel still lost its client AP. It had no
+interface left and stayed unused. On the Linksys MX5300, this is the
+radio for the channels 36-64.
+
+Decide on the actual configuration instead. The client AP is disabled
+on a radio with a mesh interface only if another enabled radio of the
+same band has none.
+
+In outdoor mode, no 5 GHz radio meshes. A radio that supports no
+outdoor channel is disabled since the previous commit, so it does not
+get a client AP either.
+
+Assisted-by: Copilot:claude-opus-5.5
+---
+ docs/features/wlan-configuration.rst           | 10 ++++++++++
+ .../upgrade/320-gluon-client-bridge-wireless   | 18 +++++++++++-------
+ 2 files changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/docs/features/wlan-configuration.rst b/docs/features/wlan-configuration.rst
+index 36402a4b..7899efa1 100644
+--- a/docs/features/wlan-configuration.rst
++++ b/docs/features/wlan-configuration.rst
+@@ -13,6 +13,16 @@ Configuring the node for outdoor use tunes the 5 GHz radio to a frequency and tr
+ It also enables dynamic frequency selection (DFS; radar detection).
+ At the same time, mesh functionality is disabled as it requires neighbouring nodes to stay on the same channel permanently.
+ 
++Multiple radios per band
++------------------------
++
++Some devices have more than one radio on the same band, e.g. two 5 GHz radios which
++support different channels. A radio that does not support the channel configured in
++the site.conf does not mesh.
++
++When at least one enabled radio of a band does not mesh, it serves the clients of
++this band, and the radios of the same band which mesh turn off their client network.
++
+ Upgrade behaviour
+ -----------------
+ 
+diff --git a/package/gluon-client-bridge/luasrc/lib/gluon/upgrade/320-gluon-client-bridge-wireless b/package/gluon-client-bridge/luasrc/lib/gluon/upgrade/320-gluon-client-bridge-wireless
+index 0c67a0db..8cee5cfc 100755
+--- a/package/gluon-client-bridge/luasrc/lib/gluon/upgrade/320-gluon-client-bridge-wireless
++++ b/package/gluon-client-bridge/luasrc/lib/gluon/upgrade/320-gluon-client-bridge-wireless
+@@ -10,19 +10,23 @@ local function count_band(band)
+ 	client_only_radio[band] = client_only_radio[band] + 1
+ end
+ 
+-wireless.foreach_radio(uci, function(radio, _, config)
+-	if not wireless.supports_channel(radio, config.channel()) then
++local function is_mesh_radio(radio)
++	return uci:get('wireless', 'mesh_' .. radio['.name']) ~= nil
++end
++
++wireless.foreach_radio(uci, function(radio)
++	if not uci:get_bool('wireless', radio['.name'], 'disabled') and not is_mesh_radio(radio) then
+ 		count_band("band_" .. radio.band)
+ 	end
+ end)
+ 
+-local function is_disabled(radio, config)
++local function is_disabled(radio)
+ 	-- now we assign radios to roles
+ 	local band = radio.band
+ 	local roles = wireless.radio_roles(uci, radio)
+-	-- if there is a radio which does not support the mesh channel, we can configure it on a different channel
+-	-- in this case, the other radio on the same band supporting the channel turns off its client radio and is mesh only
+-	local disable_client = wireless.supports_channel(radio, config.channel()) and client_only_radio['band_' .. band] > 0
++	-- if there is an enabled radio which does not mesh, it serves the clients of the band
++	-- in this case, the radios of the same band which mesh turn off their client interfaces
++	local disable_client = is_mesh_radio(radio) and client_only_radio['band_' .. band] > 0
+ 
+ 	return not util.contains(roles, 'client') or disable_client
+ end
+@@ -102,7 +106,7 @@ end
+ wireless.foreach_radio(uci, function(radio, index, config)
+ 	local radio_name = radio['.name']
+ 
+-	if not is_disabled(radio, config)  then
++	if not is_disabled(radio)  then
+ 		-- 6ghz does not support unencrypted client ifaces
+ 		if radio.band == '6g' then
+ 			configure_owe(radio, index, radio_name, config.ap.ssid())
+-- 
+2.56.1
+

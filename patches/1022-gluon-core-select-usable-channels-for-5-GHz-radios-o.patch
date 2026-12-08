@@ -1,0 +1,210 @@
+From fa454e396101e8d243705e4ab4a008346550cc2c Mon Sep 17 00:00:00 2001
+From: Grische <github@grische.xyz>
+Date: Sat, 5 Dec 2026 20:29:30 +0100
+Subject: [PATCH 1022/1024] gluon-core: select usable channels for 5 GHz radios
+ off the site channel
+
+A 5 GHz radio that does not support the site channel was configured
+with channel auto and no channel list. hostapd ACS then picked any
+channel the radio supports. On the Linksys MX5300 this includes the
+25 mW channels 149-173, the weather radar channels 120-128 and channel
+144, which is not allowed in the EU.
+
+Use the new channel ranking for these radios. The radio gets channel
+auto and the chanlist of the best usable channels. The htmode is
+narrowed if the configured channel width does not fit into them. A
+radio without any usable channel is disabled. Radios that support the
+site channel keep it.
+
+The htmode is rewritten from the mode and the selected width, so HT40+
+and HT40- become HT40. The selection does not handle the channel
+offset, so these htmodes could otherwise cover channels that were never
+checked.
+
+In regulatory domains without the harmonised EU/CEPT rules, a radio
+that cannot use the site channel still gets channel auto without a
+chanlist. In outdoor mode, its outdoor chanlist is reduced to complete
+bonded channels of the configured width, narrowing it if necessary. If
+no channel remains, the radio is disabled.
+
+Assisted-by: Copilot:claude-opus-5.5
+---
+ .../luasrc/lib/gluon/upgrade/200-wireless     | 44 ++++++-------
+ .../luasrc/usr/lib/lua/gluon/wireless.lua     | 66 +++++++++++++------
+ 2 files changed, 67 insertions(+), 43 deletions(-)
+
+diff --git a/package/gluon-core/luasrc/lib/gluon/upgrade/200-wireless b/package/gluon-core/luasrc/lib/gluon/upgrade/200-wireless
+index 054cde68..6ed69958 100755
+--- a/package/gluon-core/luasrc/lib/gluon/upgrade/200-wireless
++++ b/package/gluon-core/luasrc/lib/gluon/upgrade/200-wireless
+@@ -52,15 +52,6 @@ wireless.foreach_radio(uci, function(radio)
+ 	end
+ end)
+ 
+-local function get_channel(radio, config)
+-	if (radio.band == '5g' and wireless.is_outdoor(uci)) or not wireless.supports_channel(radio, config.channel()) then
+-		-- actual channel will be picked and probed from chanlist
+-		return 'auto'
+-	end
+-
+-	return config.channel()
+-end
+-
+ local function get_htmode(radio)
+ 	if wireless.preserve_channels(uci) then
+ 		return radio.htmode
+@@ -152,23 +143,30 @@ local function configure_mesh(radio, index, mesh_config)
+ 	})
+ end
+ 
+--- Sets the channel and returns false if the radio has no usable channel
+-local function set_channels(radio, radio_name, config)
++-- Sets the channel and returns true and the htmode with the channel width
++-- adjusted to the selected channels, or false if the radio has no usable
++-- channel
++local function set_channels(radio, radio_name, config, htmode)
+ 	if wireless.preserve_channels(uci) then
+-		return true
++		return true, htmode
+ 	end
+ 
+-	local chanlist
+-	if radio.band == '5g' and wireless.is_outdoor(uci) then
+-		chanlist = config.outdoor_chanlist()
+-		if chanlist and not wireless.supports_chanlist(radio, chanlist) then
+-			return false
+-		end
++	-- HT40+, HT40- and VHT80+80 are handled as HT40 and VHT80
++	local mode, width = htmode:match('^(%a+)(%d+)')
++	width = tonumber(width)
++
++	local selection = wireless.select_channel(uci, radio, config, width or 20)
++	if not selection then
++		return false
+ 	end
+ 
+-	uci:set('wireless', radio_name, 'channel', get_channel(radio, config))
+-	uci:set('wireless', radio_name, 'channels', chanlist)
+-	return true
++	uci:set('wireless', radio_name, 'channel', selection.channel)
++	uci:set('wireless', radio_name, 'channels', selection.channels)
++
++	if width then
++		return true, mode .. selection.width
++	end
++	return true, htmode
+ end
+ 
+ wireless.foreach_radio(uci, function(radio, index, config)
+@@ -184,12 +182,12 @@ wireless.foreach_radio(uci, function(radio, index, config)
+ 		return
+ 	end
+ 
+-	if not set_channels(radio, radio_name, config) then
++	local usable, htmode = set_channels(radio, radio_name, config, get_htmode(radio))
++	if not usable then
+ 		uci:set('wireless', radio_name, 'disabled', true)
+ 		return
+ 	end
+ 
+-	local htmode = get_htmode(radio)
+ 	local beacon_interval = config.beacon_interval()
+ 
+ 	uci:delete('wireless', radio_name, 'disabled')
+diff --git a/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless.lua b/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless.lua
+index cf0849f6..c79fc673 100644
+--- a/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless.lua
++++ b/package/gluon-core/luasrc/usr/lib/lua/gluon/wireless.lua
+@@ -1,6 +1,7 @@
+ local sysconfig = require 'gluon.sysconfig'
+ local site = require 'gluon.site'
+ local util = require 'gluon.util'
++local wireless_channels = require 'gluon.wireless.channels'
+ 
+ local unistd = require 'posix.unistd'
+ 
+@@ -39,31 +40,17 @@ local function get_wlan_mac_from_driver(radio, vif)
+ 	return addresses[vif+1]
+ end
+ 
+-function M.supports_channel(radio, channel)
++function M.supported_channels(radio)
+ 	local phy = M.find_phy(radio)
++	local channels = {}
+ 	for _, chan in ipairs(iwinfo.nl80211.freqlist(phy)) do
+-		if channel == chan.channel then
+-			return true
+-		end
++		table.insert(channels, chan.channel)
+ 	end
+-	return false
++	return channels
+ end
+ 
+--- Returns true if the radio supports at least one channel of a chanlist in
+--- the hostapd format, e.g. '100-116 132-140'
+-function M.supports_chanlist(radio, chanlist)
+-	local freqlist = iwinfo.nl80211.freqlist(M.find_phy(radio))
+-	for group in chanlist:gmatch('%S+') do
+-		local first, last = group:match('^(%d+)-(%d+)$')
+-		first = tonumber(first or group)
+-		last = tonumber(last or group)
+-		for _, chan in ipairs(freqlist) do
+-			if chan.channel >= first and chan.channel <= last then
+-				return true
+-			end
+-		end
+-	end
+-	return false
++function M.supports_channel(radio, channel)
++	return util.contains(M.supported_channels(radio), channel) ~= false
+ end
+ 
+ local radio_mac_offsets = {
+@@ -173,4 +160,43 @@ function M.is_outdoor(uci)
+ 	return uci:get_bool('gluon', 'wireless', 'outdoor')
+ end
+ 
++-- Decides the channel of a radio. config is the site.wifiX section of the
++-- radio's band and width the configured channel width in MHz.
++--
++-- Returns a table with the fields channel, channels (a chanlist for
++-- channel 'auto' or nil) and width (the channel width to use), or nil if the
++-- radio has no usable channel.
++function M.select_channel(uci, radio, config, width)
++	local outdoor = radio.band == '5g' and M.is_outdoor(uci)
++
++	if not outdoor and M.supports_channel(radio, config.channel()) then
++		return { channel = config.channel(), width = width }
++	end
++
++	if radio.band ~= '5g' then
++		return { channel = 'auto', width = width }
++	end
++
++	local chanlist
++	if outdoor then
++		chanlist = config.outdoor_chanlist()
++	end
++
++	local selected, selected_width = wireless_channels.select(M.supported_channels(radio), {
++		regdom = site.regdom(),
++		width = width,
++		outdoor = outdoor,
++		chanlist = chanlist,
++	})
++	if selected then
++		return { channel = 'auto', channels = table.concat(selected, ' '), width = selected_width }
++	end
++
++	if chanlist or wireless_channels.is_etsi(site.regdom()) then
++		return nil
++	end
++
++	return { channel = 'auto', width = width }
++end
++
+ return M
+-- 
+2.56.1
+
